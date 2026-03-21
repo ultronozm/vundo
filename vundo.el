@@ -219,6 +219,13 @@ most recent such node, which receives the face `vundo-last-saved'."
   :type '(choice (const :tag "Bottom" bottom)
                  (const :tag "Top"    top)))
 
+(defcustom vundo-use-region-undo nil
+  "If non-nil, an active region limits history shown by `vundo'.
+When enabled and the region is active, `vundo' uses Emacs's
+region-selective undo list.  This provides a linear preview of what
+`undo' and `undo-redo' would do with that active region."
+  :type 'boolean)
+
 ;;;###autoload
 (defconst vundo-ascii-symbols
   '((selected-node . ?x)
@@ -615,6 +622,80 @@ unmodified), unless NO-BUFFER is non-nil."
                     (not (buffer-modified-p))
                     (visited-file-modtime)))))))
 
+;;; Region undo session state
+
+(defvar-local vundo--region-session nil
+  "Non-nil when this vundo buffer is in region-undo mode.")
+
+;; Session-level invariants:
+;; - Region mode is active iff `vundo--region-session' is non-nil.
+;; - Undo/redo invertibility is tracked by `redo-stack' entries
+;;   (redo-list . pending-before-undo).
+;; - External edits are detected via `vundo--prev-undo-list'; region
+;;   markers let refresh rebuild the session.
+(cl-defstruct vundo--region-session
+  "State for a region-limited vundo session."
+  (pending
+   nil
+   :type list
+   :documentation "Pending selective undo list.")
+  (mod-list
+   nil
+   :type vector
+   :documentation "Modifications derived from pending list.")
+  (redo-stack
+   nil
+   :type list
+   :documentation "Stack of undo steps.
+Each undo step pushes (redo-list . pending-before-undo).  Redo pops one
+entry, applies redo-list, and restores the saved pending list.")
+  (step
+   nil
+   :type integer
+   :documentation "Current position in region history.")
+  (rollback-step
+   nil
+   :type integer
+   :documentation "Step to return to when rolling back on quit.")
+  (beg-marker
+   nil
+   :type marker
+   :documentation "Marker for region start in original buffer.
+Used to restart the region session on refresh.")
+  (end-marker
+   nil
+   :type marker
+   :documentation "Marker for region end in original buffer.
+Used to restart the region session on refresh."))
+
+(defun vundo--region-current-node (session)
+  "Return the node at SESSION's current step."
+  (aref (vundo--region-session-mod-list session)
+        (vundo--region-session-step session)))
+
+(defun vundo--region-max-step (session)
+  "Return the maximum step index for SESSION."
+  (1- (length (vundo--region-session-mod-list session))))
+
+(defun vundo--region-sync-prev-undo-list (vundo-buf undo-list)
+  "Sync `vundo--prev-undo-list' in VUNDO-BUF to UNDO-LIST.
+Invariant: after each successful region undo/redo step, the vundo buffer's
+cached undo-list head matches the original buffer's `buffer-undo-list'."
+  (with-current-buffer vundo-buf
+    (setq vundo--prev-undo-list undo-list)))
+
+(defvar vundo--prev-mod-list)
+(defun vundo--region-refresh-display ()
+  "Refresh node highlighting in region mode without rebuilding tree."
+  (when vundo--region-session
+    (let ((node (vundo--region-current-node vundo--region-session)))
+      (vundo--highlight-node node)
+      (goto-char (vundo-m-point node))
+      (when vundo-highlight-saved-nodes
+        (vundo--highlight-last-saved-node
+         vundo--prev-mod-list
+         vundo--timestamps)))))
+
 ;;; Draw tree
 
 (defun vundo--put-node-at-point (node)
@@ -921,8 +1002,12 @@ This function modifies `vundo--prev-mod-list',
                   (vundo-m-undo-list (aref mod-list 1)))))))))
 
 (defun vundo--current-node (mod-list)
-  "Return the currently highlighted node in MOD-LIST."
-  (vundo--master-eqv-mod-of (aref mod-list (1- (length mod-list)))))
+  "Return the currently highlighted node in MOD-LIST.
+In region mode, this function ignores `mod-list' and depends on
+buffer-local session state, assuming current buffer is the vundo buffer."
+  (if vundo--region-session
+      (vundo--region-current-node vundo--region-session)
+    (vundo--master-eqv-mod-of (aref mod-list (1- (length mod-list))))))
 
 (defun vundo--highlight-node (node)
   "Highlight NODE as current node."
@@ -963,16 +1048,348 @@ Consults the alist of TIMESTAMPS.  This moves the overlay
       (move-overlay vundo--highlight-last-saved-overlay
                     (1- node-pt) node-pt))))
 
+(defun vundo--setup-region-session (orig-buf beg end vundo-buf)
+  "Initialize region-limited undo session for ORIG-BUF from BEG to END.
+Draw the linear history into VUNDO-BUF and set session state."
+  (with-current-buffer orig-buf
+    (unless (< beg end)
+      (user-error "Region is empty"))
+    (let* ((orig-undo-list buffer-undo-list)
+           (pending
+            (let ((pending-undo-list nil)
+                  (undo-in-region t)
+                  (undo-in-progress t))
+              (undo-start beg end)
+              (vundo--sans-nil pending-undo-list))))
+      (unless (listp pending)
+        (user-error "No undo information in this region"))
+      (let* ((mod-list (vundo--mod-list-from pending))
+             (mod-hash (vundo--update-mapping mod-list))
+             (_ (vundo--build-tree mod-list mod-hash))
+             (timestamps (vundo--record-timestamps mod-list))
+             (session (make-vundo--region-session
+                       :pending pending
+                       :mod-list mod-list
+                       :redo-stack nil
+                       :step (1- (length mod-list))
+                       :rollback-step (1- (length mod-list))
+                       :beg-marker (copy-marker beg)
+                       :end-marker (copy-marker end t))))
+        (with-current-buffer vundo-buf
+          (setq vundo--region-session session
+                ;; Mirror SESSION's mod-list in the existing vundo
+                ;; variables so display/diff helpers keep working.
+                vundo--prev-mod-list mod-list
+                vundo--prev-mod-hash mod-hash
+                vundo--prev-undo-list orig-undo-list
+                vundo--orig-buffer orig-buf
+                vundo--timestamps timestamps)
+          (let ((inhibit-read-only t)
+                (node (vundo--region-current-node session)))
+            (vundo--draw-tree mod-list)
+            (vundo--highlight-node node)
+            (goto-char (vundo-m-point node))
+            (when vundo-highlight-saved-nodes
+              (vundo--highlight-last-saved-node mod-list timestamps))))
+        session))))
+
+(defun vundo--region-skip-to-next-record (pending)
+  "Skip one undo record in PENDING and return the remaining list.
+PENDING should be a selective `pending-undo-list' as produced by
+`undo-start' for a region; each record is a run of non-nil entries
+terminated by a nil boundary.  This function skips the run and the
+following boundary and returns the remaining list."
+  (while (and (consp pending) (car pending))
+    (setq pending (cdr pending)))
+  (if (consp pending)
+      (cdr pending)
+    pending))
+
+(defun vundo--region-record-redo (old-undo-list)
+  "Normalize the redo record list created by the last undo step.
+OLD-UNDO-LIST should be the head of `buffer-undo-list' immediately
+before the most recent `primitive-undo' call in this region session.
+Mutate `buffer-undo-list' to ensure a boundary between the new redo
+entries and OLD-UNDO-LIST, and record the redo mapping in
+`undo-equiv-table'.  Return the first non-boundary redo record."
+  (if (eq buffer-undo-list old-undo-list)
+      ;; Some in-region records (eg, timestamps) can be undone without
+      ;; producing any redo entries (i.e., `primitive-undo' doesn't push
+      ;; anything to `buffer-undo-list').  In that case there is no redo
+      ;; list to record.
+      nil
+    ;; Ensure there is a boundary between the new redo entries and
+    ;; OLD-UNDO-LIST.
+    (when (and (consp buffer-undo-list)
+               (consp old-undo-list)
+               (not (eq buffer-undo-list old-undo-list)))
+      (let ((cell buffer-undo-list))
+        (while (and (consp cell)
+                    (not (eq (cdr cell) old-undo-list)))
+          (setq cell (cdr cell)))
+        (when (and (consp cell)
+                   (car old-undo-list))
+          (setcdr cell (cons nil old-undo-list)))))
+    ;; Skip boundaries so `undo-equiv-table' points at the first redo record.
+    (let ((list buffer-undo-list))
+      (while (and (consp list) (null (car list)))
+        (setq list (cdr list)))
+      (when (consp list)
+        (puthash list 'undo-in-region undo-equiv-table))
+      list)))
+
+(defun vundo--region-inserted-ranges (pending)
+  "Return inserted ranges for the first undo record in PENDING.
+PENDING should point at the start of an undo record in a selective
+`pending-undo-list' as produced by `undo-start'.  This inspects only the
+first record (up to its nil boundary) and returns a list of (BEG . END)
+ranges for text inserted when undoing (STRING . POS) entries.
+
+The list is sorted by descending BEG so deletions can be applied without
+position shifting."
+  (let (ranges)
+    (while (and (consp pending) (car pending))
+      (let ((entry (car pending)))
+        (when (and (consp entry)
+                   (stringp (car entry))
+                   (integerp (cdr entry)))
+          (let* ((pos (cdr entry))
+                 (beg (abs pos))
+                 (end (+ beg (length (car entry)))))
+            (push (cons beg end) ranges))))
+      (setq pending (cdr pending)))
+    (sort ranges (lambda (a b) (> (car a) (car b))))))
+
+(defun vundo--region-contiguous-end (beg inserted-ranges)
+  "Return the end of the inserted block in INSERTED-RANGES starting at BEG.
+Emacs can coalesce adjacent insertions into one redo deletion range, so a
+delete range that starts at BEG is valid up to the end of the contiguous
+inserted block that also starts at BEG.  Return nil if no inserted range in
+INSERTED-RANGES starts at BEG."
+  (let ((max-end beg)
+        found
+        changed)
+    (dolist (range inserted-ranges)
+      (when (= (car range) beg)
+        (setq max-end (max max-end (cdr range))
+              found t)))
+    (when found
+      (setq changed t)
+      (while changed
+        (setq changed nil)
+        (dolist (range inserted-ranges)
+          (let ((ins-beg (car range))
+                (ins-end (cdr range)))
+            (when (and (<= beg ins-beg)
+                       (<= ins-beg max-end)
+                       (> ins-end max-end))
+              (setq max-end ins-end
+                    changed t)))))
+      max-end)))
+
+(defun vundo--region-clamp-redo-delete-ranges (redo-list pending)
+  "Clamp deletion ranges in REDO-LIST using string insertions in PENDING.
+When undoing a record that consists of (STRING . POS) insertions (plus
+optional marker-adjustment and point entries), Emacs sometimes generates a
+redo deletion range that extends beyond the inserted text.  Emacs may also
+coalesce adjacent insertions into a single (BEG . END), so clamp against the
+entire contiguous inserted block that starts at BEG."
+  (let ((inserted-ranges (vundo--region-inserted-ranges pending)))
+    (when (and (consp redo-list) inserted-ranges)
+      (let ((cell redo-list))
+        (while (and (consp cell) (car cell))
+          (let ((entry (car cell)))
+            (when (and (consp entry)
+                       (integerp (car entry))
+                       (integerp (cdr entry)))
+              (let* ((beg (car entry))
+                     (max-end
+                      (vundo--region-contiguous-end beg inserted-ranges)))
+                (when max-end
+                  ;; Only shrink over-extended ranges.  A record can contain
+                  ;; multiple (BEG . END) entries with the same BEG (e.g. separate
+                  ;; (STRING . POS) insertions at the same position), so never
+                  ;; expand or rewrite valid delete ranges.
+                  (when (> (cdr entry) max-end)
+                    (setcdr entry max-end))))))
+          (setq cell (cdr cell)))))))
+
+(defun vundo--region-synthesize-redo (old-undo-list ranges)
+  "Prepend a synthetic redo record that deletes RANGES.
+This is a fallback for selective region undo steps where Emacs does not
+generate redo information in `buffer-undo-list'.  OLD-UNDO-LIST should be
+the value of `buffer-undo-list' immediately before the undo step.  RANGES
+should be a list of (BEG . END) deletion ranges sorted from highest to
+lowest BEG (to avoid position shifting).  Return the redo list head, or
+nil if no redo record was created."
+  (when ranges
+    ;; Insert a boundary so this record is distinct from OLD-UNDO-LIST.
+    (setq buffer-undo-list (append ranges (cons nil old-undo-list)))
+    (puthash buffer-undo-list 'undo-in-region undo-equiv-table)
+    buffer-undo-list))
+
+(defun vundo--region-next-undo-record (pending)
+  "Return the next text-changing selective undo record from PENDING.
+Skip position-only records.  Signal `user-error' if no further region undo
+record remains."
+  (while (and (consp pending)
+              (car pending)
+              (vundo--position-only-p pending))
+    (setq pending (vundo--region-skip-to-next-record pending)))
+  (unless (and (consp pending) (car pending))
+    (user-error "No further undo information for this region"))
+  pending)
+
+(defun vundo--region-derive-redo (old-undo-list prev-pending)
+  "Return redo info for an undo of PREV-PENDING.
+OLD-UNDO-LIST must be the original `buffer-undo-list' head from before the
+corresponding `primitive-undo' call.  Prefer the native redo record produced
+by Emacs; synthesize one only when Emacs produced none."
+  (let* ((redo-list (vundo--region-record-redo old-undo-list))
+         (inserted-ranges
+          (and (null redo-list)
+               (vundo--region-inserted-ranges prev-pending))))
+    (when inserted-ranges
+      (setq redo-list
+            (vundo--region-synthesize-redo old-undo-list inserted-ranges)))
+    redo-list))
+
+(defun vundo--region-apply-redo-record (redo-list prev-pending)
+  "Apply REDO-LIST for PREV-PENDING and return new `buffer-undo-list'.
+PREV-PENDING is the selective undo record saved before the corresponding undo
+step.  It is used only to repair redo delete ranges when Emacs overextends
+them."
+  (when redo-list
+    (vundo--region-clamp-redo-delete-ranges redo-list prev-pending)
+    (unless (and (consp redo-list)
+                 (eq (gethash redo-list undo-equiv-table)
+                     'undo-in-region))
+      (error "Redo information for this region is inconsistent"))
+    ;; Match `undo-redo' by setting `buffer-undo-list' to what remains of the
+    ;; redo list, so the next regional undo restarts from the right head.
+    (setq buffer-undo-list (primitive-undo 1 redo-list)))
+  buffer-undo-list)
+
+(defun vundo--region-undo (n)
+  "Undo N steps within region session.
+Return the number of steps actually performed.  Mutate the original
+buffer and its `buffer-undo-list'.  Update `vundo--prev-undo-list' and
+the session fields `pending', `redo-stack', and `step'."
+  (let* ((session vundo--region-session)
+         (vundo-buf (current-buffer))
+         (orig vundo--orig-buffer)
+         (steps 0))
+    (with-current-buffer orig
+      (setq-local buffer-read-only t)
+      (while (< steps n)
+        (let* ((pending-undo-list (vundo--region-session-pending session))
+               (undo-in-region t)
+               (undo-in-progress t))
+          (setq pending-undo-list
+                (vundo--region-next-undo-record pending-undo-list))
+          ;; Save the exact selective record we are about to consume so redo can
+          ;; restore the same starting point and remain invertible.
+          (setf (vundo--region-session-pending session) pending-undo-list)
+          (let* ((prev-pending pending-undo-list)
+                 (old-undo-list buffer-undo-list))
+            (setq pending-undo-list (primitive-undo 1 pending-undo-list))
+            (when (null pending-undo-list)
+              (setq pending-undo-list t))
+            (push (cons (vundo--region-derive-redo old-undo-list prev-pending)
+                        prev-pending)
+                  (vundo--region-session-redo-stack session)))
+          (setf (vundo--region-session-pending session) pending-undo-list)
+          (vundo--region-sync-prev-undo-list vundo-buf buffer-undo-list)
+          (setq steps (1+ steps)))))
+    steps))
+
+(defun vundo--region-redo (n)
+  "Redo N steps within region session.
+Return the number of steps actually performed.  Mutate the original
+buffer and its `buffer-undo-list'.  Update `vundo--prev-undo-list' and
+the session fields `pending', `redo-stack', and `step'."
+  (let* ((session vundo--region-session)
+         (vundo-buf (current-buffer))
+         (orig vundo--orig-buffer)
+         (steps 0))
+    (with-current-buffer orig
+      (setq-local buffer-read-only t)
+      (while (< steps n)
+        (let* ((redo-stack (vundo--region-session-redo-stack session))
+               (entry (car redo-stack)))
+          (unless (consp entry)
+            (user-error "No undone changes to redo in this region"))
+          (let ((redo-list (car entry))
+                (prev-pending (cdr entry)))
+            (setf (vundo--region-session-redo-stack session) (cdr redo-stack))
+            (let ((undo-in-region t)
+                  (undo-in-progress t))
+              (vundo--region-apply-redo-record redo-list prev-pending)
+              (setf (vundo--region-session-pending session) prev-pending)
+              (vundo--region-sync-prev-undo-list vundo-buf buffer-undo-list)
+              (setq steps (1+ steps)))))))
+    steps))
+
+(defun vundo--region-step (delta)
+  "Move DELTA steps along the linear region history."
+  (when vundo--region-session
+    (let* ((session vundo--region-session)
+           (cur (vundo--region-session-step session))
+           (target (+ cur delta))
+           (min-step 0)
+           (max-step (vundo--region-max-step session)))
+      (setq target (max min-step (min target max-step)))
+      (cond
+       ((< target cur)
+        (let* ((wanted (- cur target))
+               (done (vundo--region-undo wanted)))
+          (setf (vundo--region-session-step session) (- cur done))))
+       ((> target cur)
+        (let* ((wanted (- target cur))
+               (done (vundo--region-redo wanted)))
+          (setf (vundo--region-session-step session) (+ cur done)))))
+      (vundo--region-refresh-display))))
+
+(defun vundo--goto-node (dest &optional no-trim)
+  "Move to node DEST in the current vundo buffer.
+In region mode, move linearly along the region history.  In tree mode,
+move in the undo tree and refresh.  If NO-TRIM is non-nil, don't trim
+undo history after moving (tree mode only)."
+  (if vundo--region-session
+      (let* ((session vundo--region-session)
+             (target (vundo-m-idx dest))
+             (cur (vundo--region-session-step session))
+             (delta (- target cur)))
+        (when (/= delta 0)
+          (vundo--region-step delta)))
+    (let ((source (vundo--current-node vundo--prev-mod-list)))
+      (unless (eq source dest)
+        (vundo--move-to-node
+         source dest vundo--orig-buffer vundo--prev-mod-list)
+        (unless no-trim
+          (vundo--trim-undo-list
+           vundo--orig-buffer dest vundo--prev-mod-list))
+        (vundo--refresh-buffer
+         vundo--orig-buffer (current-buffer) 'incremental)))))
+
 ;;;###autoload
 (defun vundo ()
-  "Display visual undo for the current buffer."
+  "Display visual undo for the current buffer.
+If `vundo-use-region-undo' is non-nil and the region is active, limit
+the history to changes within the region."
   (interactive)
   (when (not (consp buffer-undo-list))
     (user-error "There is no undo history"))
   (when buffer-read-only
     (user-error "Buffer is read-only"))
   (run-hooks 'vundo-pre-enter-hook)
-  (let ((vundo-buf (vundo-1 (current-buffer))))
+  (let* ((region (and vundo-use-region-undo
+                      (region-active-p)
+                      (let ((beg (region-beginning))
+                            (end (region-end)))
+                        (unless (= beg end)
+                          (cons beg end)))))
+         (vundo-buf (vundo-1 (current-buffer) region)))
     (select-window
      (display-buffer
       vundo-buf
@@ -988,9 +1405,11 @@ Consults the alist of TIMESTAMPS.  This moves the overlay
     (setq vundo--roll-back-to-this
           (vundo--current-node vundo--prev-mod-list))))
 
-(defun vundo-1 (buffer)
+(defun vundo-1 (buffer &optional region)
   "Return a vundo buffer for BUFFER.
-BUFFER must have a valid `buffer-undo-list'."
+BUFFER must have a valid `buffer-undo-list'.
+If REGION is (BEG . END) and `vundo-use-region-undo' is non-nil, show
+region-limited history."
   (with-current-buffer buffer
     (let ((vundo-buf (vundo--buffer))
           (orig-buf (current-buffer)))
@@ -999,7 +1418,11 @@ BUFFER must have a valid `buffer-undo-list'."
         ;; Because major modes kill local variables.
         (unless (derived-mode-p 'vundo-mode)
           (vundo-mode))
-        (vundo--refresh-buffer orig-buf vundo-buf)
+        (if (and region vundo-use-region-undo)
+            (vundo--setup-region-session
+             orig-buf (car region) (cdr region) vundo-buf)
+          (setq vundo--region-session nil)
+          (vundo--refresh-buffer orig-buf vundo-buf))
         vundo-buf))))
 
 (defmacro vundo--check-for-command (&rest body)
@@ -1020,8 +1443,28 @@ Do sanity check, then evaluate BODY."
      (let ((undo-list (buffer-local-value
                        'buffer-undo-list vundo--orig-buffer)))
        ;; 1. Refresh if the beginning is not the same.
-       (cond ((not (eq (vundo--sans-nil undo-list)
-                       (vundo--sans-nil vundo--prev-undo-list)))
+       (cond ((and vundo--region-session
+                   (not (eq (vundo--sans-nil undo-list)
+                            (vundo--sans-nil vundo--prev-undo-list))))
+              (let* ((session vundo--region-session)
+                     (beg (marker-position
+                           (vundo--region-session-beg-marker session)))
+                     (end (marker-position
+                           (vundo--region-session-end-marker session))))
+                (if (= beg end)
+                    (progn
+                      (setq vundo--region-session nil)
+                      (vundo--refresh-buffer vundo--orig-buffer (current-buffer))
+                      (message "Refresh"))
+                  ;; Match `undo' behavior: after an edit, redo
+                  ;; history is no longer available, so restart the
+                  ;; session at tip.  Use current marker bounds.
+                  (vundo--setup-region-session
+                   vundo--orig-buffer beg end (current-buffer))
+                  (message "Refresh"))))
+             ((and (not vundo--region-session)
+                   (not (eq (vundo--sans-nil undo-list)
+                            (vundo--sans-nil vundo--prev-undo-list))))
               (vundo--refresh-buffer vundo--orig-buffer (current-buffer))
               (message "Refresh"))
              ;; 2. It is possible that GC trimmed the end of undo
@@ -1037,13 +1480,21 @@ Do sanity check, then evaluate BODY."
 Roll back changes if `vundo-roll-back-on-quit' is non-nil."
   (interactive)
   (vundo--check-for-command
-   (when (and vundo-roll-back-on-quit vundo--roll-back-to-this
-              (not (eq vundo--roll-back-to-this
-                       (vundo--current-node vundo--prev-mod-list))))
-     (vundo--move-to-node
-      (vundo--current-node vundo--prev-mod-list)
-      vundo--roll-back-to-this
-      vundo--orig-buffer vundo--prev-mod-list))
+   (if vundo--region-session
+       (when vundo-roll-back-on-quit
+         (let* ((session vundo--region-session)
+                (cur (vundo--region-session-step session))
+                (target (vundo--region-session-rollback-step session))
+                (delta (- target cur)))
+           (when (/= delta 0)
+             (vundo--region-step delta))))
+     (when (and vundo-roll-back-on-quit vundo--roll-back-to-this
+                (not (eq vundo--roll-back-to-this
+                         (vundo--current-node vundo--prev-mod-list))))
+       (vundo--move-to-node
+        (vundo--current-node vundo--prev-mod-list)
+        vundo--roll-back-to-this
+        vundo--orig-buffer vundo--prev-mod-list)))
    (with-current-buffer vundo--orig-buffer
      (setq-local buffer-read-only nil))
    (let* ((orig-buffer vundo--orig-buffer)
@@ -1252,30 +1703,32 @@ original buffer `vundo' operates on.")
 If ARG < 0, move backward."
   (interactive "p")
   (vundo--check-for-command
-   (let ((step (abs arg)))
-     (let* ((source (vundo--current-node vundo--prev-mod-list))
-            dest
-            (this source)
-            (next (if (> arg 0)
-                      (car (vundo-m-children this))
-                    (vundo-m-parent this))))
-       ;; Move to the dest node step-by-step, stop when no further
-       ;; node to go to.
-       (while (and next (> step 0))
-         (setq this next
-               next (if (> arg 0)
+   (if vundo--region-session
+       (vundo--region-step arg)
+     (let ((step (abs arg)))
+       (let* ((source (vundo--current-node vundo--prev-mod-list))
+              dest
+              (this source)
+              (next (if (> arg 0)
                         (car (vundo-m-children this))
-                      (vundo-m-parent this)))
-         (cl-decf step))
-       (setq dest this)
-       (unless (eq source dest)
-         (vundo--move-to-node
-          source dest vundo--orig-buffer vundo--prev-mod-list)
-         (vundo--trim-undo-list
-          vundo--orig-buffer dest vundo--prev-mod-list)
-         ;; Refresh display.
-         (vundo--refresh-buffer
-          vundo--orig-buffer (current-buffer) 'incremental))))
+                      (vundo-m-parent this))))
+         ;; Move to the dest node step-by-step, stop when no further
+         ;; node to go to.
+         (while (and next (> step 0))
+           (setq this next
+                 next (if (> arg 0)
+                          (car (vundo-m-children this))
+                        (vundo-m-parent this)))
+           (cl-decf step))
+         (setq dest this)
+         (unless (eq source dest)
+           (vundo--move-to-node
+            source dest vundo--orig-buffer vundo--prev-mod-list)
+           (vundo--trim-undo-list
+            vundo--orig-buffer dest vundo--prev-mod-list)
+           ;; Refresh display.
+           (vundo--refresh-buffer
+            vundo--orig-buffer (current-buffer) 'incremental)))))
    (run-hook-with-args 'vundo-after-undo-functions vundo--orig-buffer)))
 
 (defun vundo-backward (arg)
@@ -1287,6 +1740,8 @@ If ARG < 0, move forward."
 (defun vundo-next (arg)
   "Move to node below the current one. Move ARG steps."
   (interactive "p")
+  (when vundo--region-session
+    (user-error "Branch navigation is unavailable in region undo mode"))
   (vundo--check-for-command
    (let* ((source (vundo--current-node vundo--prev-mod-list))
           (parent (vundo-m-parent source)))
@@ -1326,31 +1781,39 @@ If ARG < 0, move forward."
     (or (> len 1) (eq len 0))))
 
 (defun vundo-stem-root ()
-  "Move to the beginning of the current stem."
+  "Move to the beginning of the current stem.
+In region mode, move backward as far as possible without crossing the
+empty-region barrier."
   (interactive)
   (vundo--check-for-command
-   (when-let* ((this (vundo--current-node vundo--prev-mod-list))
-               (next (vundo-m-parent this)))
-     ;; If NEXT is nil, i.e. this node doesn’t have a parent,
-     ;; do nothing.
-     (vundo--move-to-node
-      this next vundo--orig-buffer vundo--prev-mod-list)
-     (setq this next
-           next (vundo-m-parent this))
-     (while (and next (not (vundo--stem-root-p this)))
+   (if-let* ((session vundo--region-session))
+       (let ((cur (vundo--region-session-step session)))
+         (when (> cur 0)
+           (vundo--region-step (- cur))))
+     (when-let* ((this (vundo--current-node vundo--prev-mod-list))
+                 (next (vundo-m-parent this)))
+       ;; If NEXT is nil, i.e. this node doesn’t have a parent,
+       ;; do nothing.
        (vundo--move-to-node
         this next vundo--orig-buffer vundo--prev-mod-list)
        (setq this next
-             next (vundo-m-parent this)))
-     (vundo--trim-undo-list
-      vundo--orig-buffer this vundo--prev-mod-list)
-     (vundo--refresh-buffer
-      vundo--orig-buffer (current-buffer)
-      'incremental))))
+             next (vundo-m-parent this))
+       (while (and next (not (vundo--stem-root-p this)))
+         (vundo--move-to-node
+          this next vundo--orig-buffer vundo--prev-mod-list)
+         (setq this next
+               next (vundo-m-parent this)))
+       (vundo--trim-undo-list
+        vundo--orig-buffer this vundo--prev-mod-list)
+       (vundo--refresh-buffer
+        vundo--orig-buffer (current-buffer)
+        'incremental)))))
 
 (defun vundo-next-root ()
   "Move to the beginning of the next stem."
   (interactive)
+  (when vundo--region-session
+    (user-error "Stem navigation is unavailable in region undo mode"))
   (vundo--check-for-command
    (when-let* ((this (vundo--current-node vundo--prev-mod-list))
                ;; If NEXT is nil, i.e. this node doesn’t have a child,
@@ -1372,27 +1835,34 @@ If ARG < 0, move forward."
       'incremental))))
 
 (defun vundo-stem-end ()
-  "Move to the end of the current stem."
+  "Move to the end of the current stem.
+In region mode, move forward as far as possible."
   (interactive)
   (vundo--check-for-command
-   (when-let* ((this (vundo--current-node vundo--prev-mod-list))
-               (next (car (vundo-m-children this))))
-     ;; If NEXT is nil, i.e. this node doesn’t have a child,
-     ;; do nothing.
-     (vundo--move-to-node
-      this next vundo--orig-buffer vundo--prev-mod-list)
-     (setq this next
-           next (car (vundo-m-children this)))
-     (while (and next (not (vundo--stem-end-p this)))
+   (if-let* ((session vundo--region-session))
+       (let* ((cur (vundo--region-session-step session))
+              (max-step (vundo--region-max-step session))
+              (delta (- max-step cur)))
+         (when (> delta 0)
+           (vundo--region-step delta)))
+     (when-let* ((this (vundo--current-node vundo--prev-mod-list))
+                 (next (car (vundo-m-children this))))
+       ;; If NEXT is nil, i.e. this node doesn’t have a child,
+       ;; do nothing.
        (vundo--move-to-node
         this next vundo--orig-buffer vundo--prev-mod-list)
        (setq this next
-             next (car (vundo-m-children this))))
-     (vundo--trim-undo-list
-      vundo--orig-buffer this vundo--prev-mod-list)
-     (vundo--refresh-buffer
-      vundo--orig-buffer (current-buffer)
-      'incremental))))
+             next (car (vundo-m-children this)))
+       (while (and next (not (vundo--stem-end-p this)))
+         (vundo--move-to-node
+          this next vundo--orig-buffer vundo--prev-mod-list)
+         (setq this next
+               next (car (vundo-m-children this))))
+       (vundo--trim-undo-list
+        vundo--orig-buffer this vundo--prev-mod-list)
+       (vundo--refresh-buffer
+        vundo--orig-buffer (current-buffer)
+        'incremental)))))
 
 (defun vundo-goto-last-saved (arg)
   "Go back to the first saved node prior to the current node, if any.
@@ -1403,13 +1873,7 @@ moves forward in history)."
    (if-let* ((cur (vundo--current-node vundo--prev-mod-list))
              (dest (vundo--find-last-saved cur arg)))
        (progn
-         (unless (eq cur dest)
-           (vundo--move-to-node
-            cur dest vundo--orig-buffer vundo--prev-mod-list)
-           (vundo--trim-undo-list
-            vundo--orig-buffer dest vundo--prev-mod-list)
-           (vundo--refresh-buffer
-            vundo--orig-buffer (current-buffer) 'incremental))
+         (vundo--goto-node dest)
          (message "Node saved %s"
                   (format-time-string
                    "%F %r"

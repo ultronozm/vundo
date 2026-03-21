@@ -273,6 +273,19 @@ Sans ending newline."
        (undo-boundary))
      (should (equal (vundo-goto-last-saved 1) "Refresh")))))
 
+(ert-deftest vundo-test--region-diff-does-not-refresh ()
+  "vundo-diff should not trigger a refresh in a clean region session."
+  (vundo-test--setup
+   (let ((vundo-use-region-undo t))
+     (insert "A")
+     (undo-boundary)
+     (insert "B")
+     (undo-boundary)
+     (let ((beg (point-min))
+           (end (1+ (point-min))))
+       (with-current-buffer (vundo-1 (current-buffer) (cons beg end))
+         (should (not (equal (vundo-diff) "Refresh"))))))))
+
 (ert-deftest vundo-test--diff-refresh-stale-marked-node ()
   "`vundo-diff' should refresh and not produce a diff on stale vundo buffer."
   (vundo-test--setup
@@ -317,6 +330,544 @@ Sans ending newline."
      (should-not (condition-case err
                      (progn (vundo-diff) nil)
                    (error err))))))
+
+;;; Region-specific tests
+
+(defsubst vundo-test--orig-str ()
+  "(buffer-substring-no-properties (point-min) (point-max)) for orig buffer."
+  (with-current-buffer vundo--orig-buffer
+    (buffer-substring-no-properties (point-min) (point-max))))
+
+(defconst vundo-test--region-base-text
+  "0123456789\nABCDEFGHIJ\nklmnopqrst\n"
+  "Shared starting text for region selective-undo regression scenarios.")
+
+(defconst vundo-test--region-step-match-edits
+  '((:choice 0 :beg 12 :str "g")
+    (:choice 2 :beg 15)
+    (:choice 3 :beg 11 :end 16 :str "quv")
+    (:choice 0 :beg 3 :str "w")
+    (:choice 4)
+    (:choice 3 :beg 14 :end 16 :str "cs")
+    (:choice 4))
+  "Small human-readable selective-undo roundtrip scenario.")
+
+(defconst vundo-test--region-seed-26-edits
+  '((:choice 0 :beg 28 :end 33 :str "sgpjks")
+    (:choice 0 :beg 11 :end 14 :str "cdjcxx")
+    (:choice 0 :beg 36 :end 36 :str "zatib")
+    (:choice 0 :beg 54 :end 56 :str "hmviqf")
+    (:choice 4)
+    (:choice 4)
+    (:choice 3 :beg 51 :end 56 :str "dwvtxy")
+    (:choice 4)
+    (:choice 5)
+    (:choice 2 :beg 31)
+    (:choice 4)
+    (:choice 4)
+    (:choice 4)
+    (:choice 1 :beg 40 :end 43)
+    (:choice 1 :beg 7 :end 12)
+    (:choice 2 :beg 22)
+    (:choice 4)
+    (:choice 2 :beg 29)
+    (:choice 0 :beg 2 :end 4 :str "biqn")
+    (:choice 5)
+    (:choice 1 :beg 58 :end 61)
+    (:choice 0 :beg 12 :end 16 :str "wysdwj")
+    (:choice 1 :beg 58 :end 61)
+    (:choice 4)
+    (:choice 4))
+  "Delta-debugged fuzzer scenario for region redo roundtrip.")
+
+(defun vundo-test--region-init-buffer (buf)
+  "Initialize BUF for region regression scenarios."
+  (with-current-buffer buf
+    (erase-buffer)
+    (buffer-enable-undo)
+    (setq-local transient-mark-mode t)
+    (insert vundo-test--region-base-text)
+    (undo-boundary)
+    ;; Live markers keep marker-adjustment entries visible in undo history.
+    (setq-local vundo--tmp-markers
+                (list (copy-marker 1)
+                      (copy-marker 5)
+                      (copy-marker (point-max) t)))))
+
+(defun vundo-test--apply-region-edit (edit)
+  "Apply one regression EDIT to the current buffer."
+  (let* ((choice (plist-get edit :choice))
+         (beg (plist-get edit :beg))
+         (end (plist-get edit :end))
+         (str (plist-get edit :str))
+         (inhibit-read-only t))
+    (pcase choice
+      (0 (goto-char beg) (insert str))
+      (1 (when (< beg end) (delete-region beg end)))
+      (2 (goto-char beg) (insert "\n"))
+      (3 (when (< beg end)
+           (goto-char beg)
+           (delete-region beg end)
+           (insert str)))
+      (4 (goto-char (point-min)) (insert "X"))
+      (5 (goto-char (point-max)) (insert "Y"))
+      (_ (error "Unknown repro edit :choice %S" choice)))
+    (undo-boundary)))
+
+(defun vundo-test--prepare-region-buffers (orig baseline edits)
+  "Initialize ORIG and BASELINE, then apply EDITS to both buffers."
+  (dolist (buf (list orig baseline))
+    (vundo-test--region-init-buffer buf))
+  (dolist (edit edits)
+    (dolist (buf (list orig baseline))
+      (with-current-buffer buf
+        (vundo-test--apply-region-edit edit)))))
+
+(defun vundo-test--emacs-region-undo-states (buffer beg end)
+  "Return a list of buffer states for region undo in BUFFER.
+Each element is the buffer string after one selective undo step in region
+BEG..END, skipping position-only records."
+  (with-current-buffer buffer
+    (let ((pending-undo-list nil)
+          (undo-in-region t)
+          (undo-in-progress t)
+          states)
+      (undo-start beg end)
+      (setq pending-undo-list (vundo--sans-nil pending-undo-list))
+      (while (and (consp pending-undo-list) (car pending-undo-list))
+        (while (and (consp pending-undo-list)
+                    (car pending-undo-list)
+                    (vundo--position-only-p pending-undo-list))
+          (setq pending-undo-list
+                (vundo--region-skip-to-next-record pending-undo-list)))
+        (when (and (consp pending-undo-list) (car pending-undo-list))
+          (setq pending-undo-list (primitive-undo 1 pending-undo-list))
+          (when (null pending-undo-list)
+            (setq pending-undo-list t))
+          (push (vundo-test--buf-str-np) states)))
+      (nreverse states))))
+
+(defun vundo-test--region-expected-states (baseline region)
+  "Return expected selective-undo states for BASELINE in REGION."
+  (let ((beg (car region))
+        (end (cdr region)))
+    (vconcat
+     (list (with-current-buffer baseline (vundo-test--buf-str-np)))
+     (vundo-test--emacs-region-undo-states baseline beg end))))
+
+(defun vundo-test--assert-region-state (session max expected orig ctx)
+  "Assert SESSION's current state matches EXPECTED for ORIG.
+MAX is the session's maximum step index; CTX labels the assertion."
+  (let* ((cur-step (vundo--region-session-step session))
+         (idx (- max cur-step))
+         (want (aref expected idx))
+         (got (with-current-buffer orig
+                (vundo-test--buf-str-np))))
+    (ert-info ((format "assert %s step=%d idx=%d" ctx cur-step idx))
+      (should (equal got want)))))
+
+(ert-deftest vundo-test--region-diff-does-not-corrupt-buffer ()
+  "`vundo-diff' in region mode should not mutate the original buffer."
+  (vundo-test--setup
+   (let ((inhibit-message t)
+         (vundo-use-region-undo t))
+     (insert "abc\ndef\nghi\n")
+     (undo-boundary)
+     ;; Deterministic edit sequence; positions are relative to the
+     ;; current buffer content at each step.
+     (goto-char 7) (insert "\n") (undo-boundary)
+     (delete-region 6 7) (undo-boundary)
+     (delete-region 7 9) (undo-boundary)
+     (delete-region 1 3) (undo-boundary)
+     (let* ((orig (current-buffer))
+            (region (cons 3 4))
+            (tip (vundo-test--buf-str-np))
+            (diff-buf-name (concat "*vundo-diff-" (buffer-name orig) "*"))
+            (vundo-buf (with-current-buffer orig (vundo-1 orig region))))
+       (unwind-protect
+           (with-current-buffer vundo-buf
+             (should vundo--region-session)
+             (vundo-diff-unmark)
+             (vundo-diff-mark)
+             (vundo-backward 2)
+             (let* ((before (with-current-buffer orig (vundo-test--buf-str-np)))
+                    (current-node (vundo--current-node vundo--prev-mod-list))
+                    (marked-node vundo-diff--marked-node))
+               ;; Mirror the diff's "snapshot dance": temporarily visit
+               ;; MARKED then return to CURRENT.  Neither should corrupt ORIG.
+               (vundo--goto-node marked-node 'no-trim)
+               (should (equal (with-current-buffer orig (vundo-test--buf-str-np))
+                              tip))
+               (vundo--goto-node current-node)
+               (should (equal (with-current-buffer orig (vundo-test--buf-str-np))
+                              before))
+               (vundo-diff)
+               (should (equal (with-current-buffer orig (vundo-test--buf-str-np))
+                              before))))
+         (when (buffer-live-p (get-buffer diff-buf-name))
+           (kill-buffer diff-buf-name))
+         (when (buffer-live-p vundo-buf)
+           (kill-buffer vundo-buf)))))))
+
+(ert-deftest vundo-test--region-session-does-not-leak-undo-state ()
+  "Starting a region session should not leak undo internals globally.
+
+`undo-start' uses global variables like `pending-undo-list'.  Vundo should
+bind them so creating a region session doesn't affect subsequent undo/redo
+behavior in unrelated buffers."
+  (vundo-test--setup
+   (let ((vundo-use-region-undo t))
+     (insert "abc\ndef\nghi\n")
+     (undo-boundary)
+     (goto-char 2) (insert "X") (undo-boundary)
+     (let* ((region (cons 1 2))
+            (old-pending pending-undo-list)
+            (old-in-progress undo-in-progress)
+            (old-in-region undo-in-region)
+            (vundo-buf (vundo-1 (current-buffer) region)))
+       (unwind-protect
+           (with-current-buffer vundo-buf
+             (should vundo--region-session)
+             (should (eq pending-undo-list old-pending))
+             (should (eq undo-in-progress old-in-progress))
+             (should (eq undo-in-region old-in-region)))
+         (when (buffer-live-p vundo-buf)
+           (kill-buffer vundo-buf)))))))
+
+(ert-deftest vundo-test--region-step-matches-selective-undo ()
+  "Region stepping should match Emacs selective undo semantics.
+
+Regression: some selective region undo steps insert text but don't create redo
+records in `buffer-undo-list'.  Vundo must still be able to redo those steps."
+  (vundo-test--setup
+   (let ((inhibit-message t)
+         (vundo-use-region-undo t)
+         (region (cons 17 22)))
+     (clrhash undo-equiv-table)
+     (let ((orig (current-buffer))
+           (baseline (generate-new-buffer " *vundo-test-baseline*")))
+       (unwind-protect
+           (progn
+             (vundo-test--prepare-region-buffers
+              orig baseline vundo-test--region-step-match-edits)
+             (let* ((expected
+                     (vundo-test--region-expected-states baseline region))
+                    (vundo-buf (with-current-buffer orig (vundo-1 orig region))))
+               (unwind-protect
+                   (with-current-buffer vundo-buf
+                     (should vundo--region-session)
+                     (let* ((session vundo--region-session)
+                            (max (vundo--region-max-step session)))
+                       (should (= max (1- (length expected))))
+                       ;; Small human-readable scenario: jump to root, then redo.
+                       (vundo-backward 5)
+                       (vundo-test--assert-region-state
+                        session max expected orig 'after-backward)
+                       (vundo-forward 3)
+                       (vundo-test--assert-region-state
+                        session max expected orig 'after-forward)))
+                 (when (buffer-live-p vundo-buf)
+                   (kill-buffer vundo-buf)))))
+         (when (buffer-live-p baseline)
+           (kill-buffer baseline)))))))
+
+(ert-deftest vundo-test--region-redo-mismatch-ddmin-seed-26 ()
+  "Deterministic region-mode mismatch found by fuzzer (seed=26, ddmin'd).
+
+After these edits, vundo region undo/redo diverges from Emacs selective undo
+semantics (`undo-start' + `primitive-undo')."
+  (vundo-test--setup
+   (let ((inhibit-message t)
+         (vundo-use-region-undo t)
+         (region (cons 63 64)))
+     (clrhash undo-equiv-table)
+     (let ((orig (current-buffer))
+           (baseline (generate-new-buffer " *vundo-test-baseline*")))
+       (unwind-protect
+           (progn
+             (vundo-test--prepare-region-buffers
+              orig baseline vundo-test--region-seed-26-edits)
+             (let* ((expected
+                     (vundo-test--region-expected-states baseline region))
+                    (vundo-buf (with-current-buffer orig (vundo-1 orig region))))
+               (unwind-protect
+                   (with-current-buffer vundo-buf
+                     (should vundo--region-session)
+                     (let* ((session vundo--region-session)
+                            (max (vundo--region-max-step session)))
+                       (should (= max (1- (length expected))))
+                       (vundo-test--assert-region-state
+                        session max expected orig 'start)
+                       ;; ddmin result: undo three steps, then redo four.
+                       (vundo-backward 3)
+                       (vundo-test--assert-region-state
+                        session max expected orig 'after-backward)
+                       (vundo-forward 4)
+                       (vundo-test--assert-region-state
+                        session max expected orig 'after-forward)))
+                 (when (buffer-live-p vundo-buf)
+                   (kill-buffer vundo-buf)))))
+         (when (buffer-live-p baseline)
+           (kill-buffer baseline)))))))
+
+(ert-deftest vundo-test--region-step-undo-redo ()
+  "Region session can undo/redo repeatedly."
+  (vundo-test--setup
+   (let ((vundo-use-region-undo t))
+     ;; Insert A, insert some newlines, insert B.
+     ;; Then vundo with region covering just \"A\".
+     (insert "A")
+     (undo-boundary)
+     (insert "\n\n")
+     (undo-boundary)
+     (insert "B")
+     (undo-boundary)
+     (let ((beg (point-min))
+           (end (1+ (point-min))))
+       (with-current-buffer (vundo-1 (current-buffer) (cons beg end))
+         (should (equal (vundo-test--orig-str) "A\n\nB"))
+         (vundo-backward 1)
+         (should (equal (vundo-test--orig-str) "\n\nB"))
+         (vundo-forward 1)
+         (should (equal (vundo-test--orig-str) "A\n\nB"))
+         (vundo-backward 1)
+         (should (equal (vundo-test--orig-str) "\n\nB"))
+         (vundo-forward 1)
+         (should (equal (vundo-test--orig-str) "A\n\nB")))))))
+
+(ert-deftest vundo-test--region-multiple-in-region-changes ()
+  "Region session can undo/redo multiple distinct region changes."
+  (vundo-test--setup
+   (let ((vundo-use-region-undo t))
+     (insert "A")
+     (undo-boundary)
+     (insert "B")
+     (undo-boundary)
+     (insert "X")
+     (undo-boundary)
+     (let ((beg (point-min))
+           (end (+ (point-min) 2)))
+       (with-current-buffer (vundo-1 (current-buffer) (cons beg end))
+         (should (equal (vundo-test--orig-str) "ABX"))
+         (vundo-backward 1)
+         (should (equal (vundo-test--orig-str) "AX"))
+         (vundo-backward 1)
+         (should (equal (vundo-test--orig-str) "X"))
+         (vundo-forward 1)
+         (should (equal (vundo-test--orig-str) "AX"))
+         (vundo-forward 1)
+         (should (equal (vundo-test--orig-str) "ABX")))))))
+
+(ert-deftest vundo-test--region-interleaved-out-of-region-edit ()
+  "Edits while vundo is open are prevented (like tree mode)."
+  (vundo-test--setup
+   (let ((vundo-use-region-undo t))
+     (insert "A")
+     (undo-boundary)
+     (insert "\n\n")
+     (undo-boundary)
+     (insert "B")
+     (undo-boundary)
+     (let ((beg (point-min))
+           (end (1+ (point-min)))
+           (orig (current-buffer)))
+       (with-current-buffer (vundo-1 orig (cons beg end))
+         (vundo-backward 1)
+         (should (equal (vundo-test--orig-str) "\n\nB"))
+         (should-error
+          (with-current-buffer vundo--orig-buffer
+            (goto-char (point-max))
+            (insert "Z"))
+          :type 'buffer-read-only)
+         (should (equal (vundo-test--orig-str) "\n\nB")))))))
+
+(ert-deftest vundo-test--region-opt-out ()
+  "When `vundo-use-region-undo' is nil, region is ignored entirely."
+  (vundo-test--setup
+   (let ((vundo-use-region-undo nil))
+     (insert "A")
+     (undo-boundary)
+     (insert "\n\n")
+     (undo-boundary)
+     (insert "B")
+     (undo-boundary)
+     (let ((beg (point-min))
+           (end (1+ (point-min))))
+       (with-current-buffer (vundo-1 (current-buffer) (cons beg end))
+         (should (null vundo--region-session))
+         ;; In full-buffer mode, the first undo should remove "B"
+         ;; (the most recent change), not remove "A".
+         (vundo-backward 1)
+         (should (equal (with-current-buffer vundo--orig-buffer
+                          (buffer-substring-no-properties
+                           (point-min) (point-max)))
+                        "A\n\n")))))))
+
+(ert-deftest vundo-test--region-narrowed-redo-should-roundtrip ()
+  "Round-trip region undo/redo under narrowing without getting stuck.
+Regression test for redo failures caused by point-only records in the
+redo list when the buffer is narrowed."
+  (vundo-test--setup
+   (let ((vundo-use-region-undo t))
+     (insert "abcdefghij klmnopqrst uvwxyz")
+     (undo-boundary)
+
+     (goto-char 13) (insert "X") (undo-boundary)
+     (delete-region 9 11) (goto-char 9) (insert "Y") (undo-boundary)
+     (delete-region 10 11) (goto-char 10) (insert "Y") (undo-boundary)
+     (delete-region 7 9) (undo-boundary)
+     (goto-char 18) (insert "X") (undo-boundary)
+
+     (let ((orig (buffer-string)))
+       (narrow-to-region 8 17) ; end mid-word
+       (let ((region-beg 10)
+             (region-end 12))
+         (with-current-buffer (vundo-1 (current-buffer) (cons region-beg region-end))
+           (should vundo--region-session)
+           (let ((steps (vundo--region-max-step vundo--region-session)))
+             (should (> steps 0))
+             (vundo-backward steps)
+             (let ((err (condition-case e
+                            (progn (vundo-forward steps) nil)
+                          (error e))))
+               (should (null err))
+               (should (equal (with-current-buffer vundo--orig-buffer
+                                (save-restriction (widen) (buffer-string)))
+                              orig))))))))))
+
+(ert-deftest vundo-test--region-property-change ()
+  "Region mode should undo and redo text-property-only records."
+  (vundo-test--setup
+   (let ((vundo-use-region-undo t)
+         (prop 'vundo-test-prop))
+     (insert "abc")
+     (undo-boundary)
+     (put-text-property 1 2 prop t)
+     (undo-boundary)
+     (with-current-buffer (vundo-1 (current-buffer) '(1 . 2))
+       (should vundo--region-session)
+       (should (with-current-buffer vundo--orig-buffer
+                 (get-text-property 1 prop)))
+       (vundo-backward 1)
+       (should-not (with-current-buffer vundo--orig-buffer
+                     (get-text-property 1 prop)))
+       (vundo-forward 1)
+       (should (with-current-buffer vundo--orig-buffer
+                 (get-text-property 1 prop)))
+       (should (equal (vundo-test--orig-str) "abc"))))))
+
+(defun vundo-test--region-empty-p (session)
+  "Return non-nil when SESSION's region markers delimit an empty range."
+  (let* ((beg (marker-position (vundo--region-session-beg-marker session)))
+         (end (marker-position (vundo--region-session-end-marker session))))
+    (>= beg end)))
+
+(ert-deftest vundo-test--region-quit-rolls-back-after-empty ()
+  "Quit with rollback restores buffer after region becomes empty."
+  (vundo-test--setup
+   (let ((vundo-use-region-undo t)
+         (vundo-roll-back-on-quit t))
+     ;; Seed initial text outside undo history.
+     (let ((buffer-undo-list t))
+       (insert "AZ"))
+     ;; Out-of-region edit.
+     (goto-char (point-max))
+     (insert "Y")
+     (undo-boundary)
+     ;; In-region delete and insert of the first character.
+     (delete-region 1 2)
+     (undo-boundary)
+     (goto-char 1)
+     (insert "A")
+     (undo-boundary)
+     (let* ((beg 1)
+            (end 2)
+            (orig-buf (current-buffer))
+            (orig (vundo-test--buf-str-np))
+            (vundo-buf (vundo-1 orig-buf (cons beg end))))
+       (save-window-excursion
+         (let ((win (display-buffer vundo-buf)))
+           (select-window win)
+           (with-current-buffer vundo-buf
+             (let ((session vundo--region-session)
+                   (guard 0))
+               (while (and (not (vundo-test--region-empty-p session))
+                           (< guard 10))
+                 (setq guard (1+ guard))
+                 (vundo-backward 1))
+               (vundo-quit))))
+         (should (equal (with-current-buffer orig-buf
+                          (vundo-test--buf-str-np))
+                        orig)))))))
+
+(ert-deftest vundo-test--region-quit-rolls-back-after-empty-with-redo ()
+  "Quit with rollback restores buffer after empty barrier and redo."
+  (vundo-test--setup
+   (let ((vundo-use-region-undo t)
+         (vundo-roll-back-on-quit t))
+     ;; Seed initial text outside undo history.
+     (let ((buffer-undo-list t))
+       (insert "AZ"))
+     ;; Out-of-region edit.
+     (goto-char (point-max))
+     (insert "Y")
+     (undo-boundary)
+     ;; In-region delete and insert of the first character.
+     (delete-region 1 2)
+     (undo-boundary)
+     (goto-char 1)
+     (insert "A")
+     (undo-boundary)
+     (let* ((beg 1)
+            (end 2)
+            (orig-buf (current-buffer))
+            (orig (vundo-test--buf-str-np))
+            (vundo-buf (vundo-1 orig-buf (cons beg end))))
+       (save-window-excursion
+         (let ((win (display-buffer vundo-buf)))
+           (select-window win)
+           (with-current-buffer vundo-buf
+             (let ((session vundo--region-session)
+                   (guard 0))
+               (while (and (not (vundo-test--region-empty-p session))
+                           (< guard 10))
+                 (setq guard (1+ guard))
+                 (vundo-backward 1))
+               (should (> guard 0))
+               (should (vundo-test--region-empty-p session))
+               (let ((before (vundo-test--orig-str)))
+                 (vundo-forward 1)
+                 (should (not (equal (vundo-test--orig-str) before))))
+               (vundo-quit))))
+         (should (equal (with-current-buffer orig-buf
+                          (vundo-test--buf-str-np))
+                        orig)))))))
+
+(ert-deftest vundo-test--region-preserves-mark ()
+  "Region undo should not clobber the original buffer's mark."
+  (vundo-test--setup
+   (let ((vundo-use-region-undo t))
+     (insert "A")
+     (undo-boundary)
+     (insert "B")
+     (undo-boundary)
+     (let* ((beg (point-min))
+            (end (1+ (point-min)))
+            (orig-buf (current-buffer))
+            (orig-mark 2)
+            (orig-marker (mark-marker)))
+       (set-marker orig-marker orig-mark)
+       (setq mark-active t)
+       (let ((vundo-buf (vundo-1 orig-buf (cons beg end))))
+         (save-window-excursion
+           (let ((win (display-buffer vundo-buf)))
+             (select-window win)
+             (with-current-buffer vundo-buf
+               (vundo-backward 1)
+               (vundo-quit))))
+         (with-current-buffer orig-buf
+           (should (= (mark) orig-mark))
+           (should mark-active)))))))
 
 (provide 'vundo-test)
 

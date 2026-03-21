@@ -26,6 +26,18 @@ should pop up. To move around, type:
   C-c C-s (or whatever binding you used for save-buffer)
       to save the buffer at the current undo state
 
+If you enable the user option `vundo-use-region-undo', then when the
+region is active, `vundo' shows a history limited to changes that
+touch the region.  This is a simple, linear preview of what `undo' and
+`undo-redo' would do with the active region.  Branch navigation
+commands (n/p/w) are disabled in that mode, and stem root/end (a/e)
+move to the ends of the linear region history.  If normal buffer edits
+change history while vundo is open, region mode refreshes/restarts the
+linear session from the current active region.  Region mode is tested
+against Emacs selective undo for ordinary text changes, marker/timestamp
+records, and text-property changes; other extensible undo item kinds
+still rely on Emacs's underlying undo primitives.
+
 n/p may need some more explanation. In the following tree, n/p can
 move between A and B because they share a parent (thus at a branching
 point), but not C and D. To make it clear, branches you can switch
